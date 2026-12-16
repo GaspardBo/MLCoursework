@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
-from time import time
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -141,7 +141,7 @@ def train(
     best_eval_return = -np.inf
     best_state_dict = deepcopy(agent_policy.state_dict())
 
-    start_time = time()
+    start_time = perf_counter()
     step_count = 0
     batch_idx = 0
     episode_idx = 0
@@ -151,7 +151,7 @@ def train(
         pbar.update(step_count - pbar.n)
         return (
             step_count + eval_cost < config.max_steps
-            and time() - start_time < config.max_time
+            and perf_counter() - start_time < config.max_time
         )
 
     while budget_remaining():

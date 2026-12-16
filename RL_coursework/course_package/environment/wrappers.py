@@ -1,5 +1,6 @@
 """Array interface of the DER environment used throughout the coursework."""
 
+import math
 from typing import Any
 
 import numpy as np
@@ -14,6 +15,14 @@ _NO_COPY_MESSAGE = (
     "to its environment, and every simulated step must go through env.step() so it "
     "is counted in the budget."
 )
+
+
+class BudgetExceededError(BaseException):
+    """Stops a ``train`` call that has used up the steps or time of its stage.
+
+    Derives from ``BaseException`` so that ``except Exception`` in an algorithm
+    does not catch it. ``run_curriculum`` handles it.
+    """
 
 
 class _NonCopyableDERMultiAgentEnv(DERMultiAgentEnv):
@@ -61,6 +70,7 @@ class MARLEnv(Wrapper):
         # Number of env.step() calls made on this env, i.e. the steps billed to a
         # training budget.
         self.step_count = 0
+        self.max_steps = math.inf  # set by run_curriculum
         self._done = True
 
     def reset(
@@ -73,6 +83,8 @@ class MARLEnv(Wrapper):
 
     def step(self, actions: NDArray) -> tuple[NDArray, NDArray, bool, bool, dict]:
         """Apply the joint ``(num_agents, 2)`` action and advance one hour."""
+        if self.step_count >= self.max_steps:
+            raise BudgetExceededError("step budget")
         if self._done:
             raise RuntimeError("Episode has finished. Call reset() before step().")
         actions = np.asarray(actions, dtype=np.float32)

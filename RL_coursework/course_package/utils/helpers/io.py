@@ -58,6 +58,7 @@ class CSVLogger:
             entropy,
             time(),
         ])
+        self.file.flush()  # keep the log complete if training is stopped
 
     def close(self):
         self.file.close()

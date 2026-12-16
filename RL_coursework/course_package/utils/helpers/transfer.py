@@ -6,13 +6,23 @@ environment with household ``k`` only, plus the policy returned by stage ``k - 1
 stages: it is pickled and unpickled, as in grading, and must stay below
 ``MAX_POLICY_BYTES``. After every stage the policy is evaluated on every household
 of a validation environment, which gives a matrix of mean episode returns.
+
+A stage that uses up its budget never aborts the curriculum. ``train`` is still
+running and the budget is consumed, the function is stopped and the policy it holds
+is carried on.
 """
 
+import ast
+import ctypes
+import inspect
 import pickle
-from collections.abc import Callable, Sequence
+import textwrap
+import threading
+from collections.abc import Callable, Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from time import perf_counter
+from types import FrameType
 from typing import Any
 
 import numpy as np
@@ -20,6 +30,7 @@ import torch
 from numpy.typing import NDArray
 
 from course_package import Expert, MARLEnv, select_prosumers
+from course_package.environment.wrappers import BudgetExceededError
 from course_package.utils.helpers.helpers import (
     BaseAlgorithmConfig,
     _shared_policy_actions,
@@ -35,11 +46,10 @@ STAGE_SEED_STRIDE = 10_000
 NUM_THREADS = 1
 """PyTorch threads during a curriculum, as in grading (small networks run faster on one)."""
 
+RETURN_RESERVE = 2.0
+"""Seconds of the stage budget left to ``train`` for returning (at most 20 % of it)."""
+
 TrainFn = Callable[[MARLEnv, BaseAlgorithmConfig, int, Any], tuple[Any, dict]]
-
-
-class BudgetExceededError(RuntimeError):
-    """A stage used more environment steps or time than its budget."""
 
 
 class ZeroPolicy:
@@ -70,7 +80,7 @@ class CurriculumResult:
     Attributes
     ----------
     policy
-        Policy returned by the last stage.
+        Policy of the last stage.
     stage_houses : list[str]
         Household trained at each stage, in order.
     eval_houses : list[str]
@@ -143,7 +153,9 @@ def evaluate_households(env: MARLEnv, policy: Any, seed: int = 1234) -> NDArray:
     NDArray
         ``(num_episodes, num_agents)`` episode returns.
     """
-    return _episode_returns(env, lambda obs: _shared_policy_actions(env, policy, obs), seed)
+    return _episode_returns(
+        env, lambda obs: _shared_policy_actions(env, policy, obs), seed
+    )
 
 
 def evaluate_expert_households(
@@ -162,23 +174,126 @@ def evaluate_expert_households(
         for expert in experts:
             expert.reset()
 
-    return _episode_returns(env, lambda obs: expert_actions(env, experts), seed, reset_experts)
+    return _episode_returns(
+        env, lambda obs: expert_actions(env, experts), seed, reset_experts
+    )
+
+
+def _set_async_error(thread_id: int, error: type[BaseException] | None) -> None:
+    """Raise ``error`` in a running thread; ``None`` cancels one not raised yet."""
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread_id), None if error is None else ctypes.py_object(error)
+    )
 
 
 def check_stage_budget(
-    steps: int, seconds: float, config: BaseAlgorithmConfig, house: str
+    thread_id: int, finished: threading.Event, lock: threading.Lock, max_time: float
 ) -> None:
-    """Raise ``BudgetExceededError`` if a stage went over ``max_steps`` or ``max_time``."""
-    if steps > config.max_steps:
-        raise BudgetExceededError(
-            f"Stage {config.stage} ({house}) used {steps} env steps; "
-            f"the budget is {config.max_steps}."
-        )
-    if seconds > config.max_time:
-        raise BudgetExceededError(
-            f"Stage {config.stage} ({house}) took {seconds:.1f} s; "
-            f"the budget is {config.max_time:.0f} s."
-        )
+    """Stop the training thread if it has not ``finished`` after ``max_time`` seconds.
+
+    Runs in its own thread, next to ``train``. Repeats every second in case the
+    interruption is lost (e.g. raised inside a destructor).
+    """
+    timeout = min(max_time, threading.TIMEOUT_MAX)
+    while not finished.wait(timeout):
+        with lock:
+            if finished.is_set():
+                return
+            _set_async_error(thread_id, BudgetExceededError)
+        timeout = 1.0
+
+
+def _returned_pairs(node: ast.AST) -> Iterator[list[ast.expr]]:
+    """Yield the ``[a, b]`` of every ``return a, b``, skipping nested functions."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(
+            child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        ):
+            continue
+        if (
+            isinstance(child, ast.Return)
+            and isinstance(child.value, ast.Tuple)
+            and len(child.value.elts) == 2
+        ):
+            yield child.value.elts
+        yield from _returned_pairs(child)
+
+
+def _lookup(expr: ast.expr, variables: dict[str, Any]) -> Any:
+    """Value of a plain or dotted name (``agent``, ``trainer.policy``), else ``None``."""
+    if isinstance(expr, ast.Name):
+        return variables.get(expr.id)
+    if isinstance(expr, ast.Attribute):
+        return getattr(_lookup(expr.value, variables), expr.attr, None)
+    return None
+
+
+def _held_result(frame: FrameType) -> tuple[Any, dict]:
+    """Return the ``(policy, paths)`` held by a ``train`` call that was stopped.
+
+    They are the variables named in its last ``return <policy>, <paths>``, whatever
+    their names. Falls back to the ``policy`` argument and to no paths.
+    """
+    variables = dict(frame.f_locals)
+    try:
+        source = textwrap.dedent(inspect.getsource(frame.f_code))
+        pairs = list(_returned_pairs(ast.parse(source).body[0]))
+    except (OSError, SyntaxError, IndexError):
+        pairs = []
+    policy, paths = (
+        (_lookup(e, variables) for e in pairs[-1]) if pairs else (None, None)
+    )
+    if not callable(getattr(policy, "act", None)):
+        policy = variables.get("policy")
+    return policy, paths if isinstance(paths, dict) else {}
+
+
+def _train_stage(
+    train_fn: TrainFn, env: MARLEnv, config: BaseAlgorithmConfig, seed: int, policy: Any
+) -> tuple[Any, dict, str | None]:
+    """Run ``train_fn`` within the budget of ``config``.
+
+    Returns ``(policy, paths, exhausted)``: what ``train_fn`` returned and ``None``
+    or, if it had to be stopped, what it held and the budget that ran out.
+    """
+    reserve = min(RETURN_RESERVE, 0.2 * config.max_time)
+    train_config = replace(config, max_time=config.max_time - reserve)
+    env.max_steps = config.max_steps
+
+    thread_id, finished, lock = (
+        threading.get_ident(),
+        threading.Event(),
+        threading.Lock(),
+    )
+
+    def release() -> None:
+        with lock:
+            finished.set()
+            _set_async_error(thread_id, None)
+
+    result, traceback, exhausted = None, None, "time budget"
+    try:
+        threading.Thread(
+            target=check_stage_budget,
+            args=(thread_id, finished, lock, config.max_time),
+            daemon=True,
+        ).start()
+        try:
+            result = train_fn(env, train_config, seed, policy)
+        except BudgetExceededError as stop:
+            traceback = stop.__traceback__.tb_next  # the frame of train_fn
+            exhausted = str(stop) or exhausted
+        finally:
+            release()
+    except BudgetExceededError:  # time ran out while leaving train_fn
+        release()
+
+    if result is not None:
+        return *result, None
+    if traceback is not None:
+        policy, paths = _held_result(traceback.tb_frame)
+        return policy, paths, exhausted
+    return policy, {}, exhausted
 
 
 def carry_policy(policy: Any, max_bytes: int = MAX_POLICY_BYTES) -> tuple[Any, int]:
@@ -238,14 +353,14 @@ def run_curriculum(
     verbose : bool, default=True
         Print one line per stage.
 
-    Raises
-    ------
-    BudgetExceededError
-        If a stage uses more than ``config.max_steps`` steps or ``config.max_time``
-        seconds.
-
     Notes
     -----
+    A ``train_fn`` still running after ``config.max_steps`` steps or
+    ``config.max_time`` seconds is stopped and the curriculum goes on with the policy
+    it holds: the variable on its ``return`` line or, if not set yet, its ``policy``
+    argument. If there is none, the stage has NaN returns and the next one receives
+    ``policy=None``.
+
     PyTorch runs with ``NUM_THREADS`` threads during the curriculum, as in grading,
     so stage times match the graded ones.
     """
@@ -259,8 +374,15 @@ def run_curriculum(
     torch.set_num_threads(NUM_THREADS)
     try:
         policy, rows, reports = _run_stages(
-            train_fn, config, train_config, val_env, houses, seed, max_policy_bytes,
-            eval_seed, verbose,
+            train_fn,
+            config,
+            train_config,
+            val_env,
+            houses,
+            seed,
+            max_policy_bytes,
+            eval_seed,
+            verbose,
         )
     finally:
         torch.set_num_threads(threads)
@@ -291,12 +413,23 @@ def _run_stages(
         env = make_stage_env(train_config, house)
         stage_config = replace(config, stage=k)
         start = perf_counter()
-        policy, paths = train_fn(env, stage_config, seed + STAGE_SEED_STRIDE * k, policy)
+        policy, paths, exhausted = _train_stage(
+            train_fn, env, stage_config, seed + STAGE_SEED_STRIDE * k, policy
+        )
         seconds = perf_counter() - start
-        check_stage_budget(env.step_count, seconds, stage_config, house)
-        policy, policy_bytes = carry_policy(policy, max_policy_bytes)
+        if exhausted and verbose:
+            held = "no policy yet" if policy is None else "its current policy"
+            print(
+                f"Stage {k + 1}/{len(houses)} ({house}): {exhausted} consumed, "
+                f"training stopped; continuing with {held}."
+            )
 
-        rows.append(evaluate_households(val_env, policy, eval_seed).mean(axis=0))
+        if exhausted and policy is None:
+            policy_bytes = 0
+            rows.append(np.full(val_env.num_agents, np.nan, dtype=np.float32))
+        else:
+            policy, policy_bytes = carry_policy(policy, max_policy_bytes)
+            rows.append(evaluate_households(val_env, policy, eval_seed).mean(axis=0))
         reports.append(StageReport(house, env.step_count, seconds, policy_bytes, paths))
         if verbose:
             print(

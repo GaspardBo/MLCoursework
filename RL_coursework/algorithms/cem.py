@@ -5,7 +5,7 @@ collapse when only a few elites are available.
 """
 
 from dataclasses import dataclass
-from time import time
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -105,7 +105,7 @@ def train(
     save_paths = {"shared_policy": save_folder / "shared_policy.pt"}
     logger = CSVLogger(save_folder / "shared_policy.csv")
 
-    start_time = time()
+    start_time = perf_counter()
     step_count = 0
     generation = 0
     candidate_cost = env.episode_len * config.num_eval_episodes
@@ -115,7 +115,7 @@ def train(
         pbar.update(step_count - pbar.n)
         return (
             step_count + candidate_cost <= config.max_steps
-            and time() - start_time < config.max_time
+            and perf_counter() - start_time < config.max_time
         )
 
     while budget_remaining():
@@ -140,7 +140,7 @@ def train(
             fitness.append(float(returns.mean(axis=0).sum()))
             step_count += env.episode_len * config.num_eval_episodes
 
-        if not samples:
+        if len(samples) <= elite_size:  # too few candidates to select from
             break
 
         samples = torch.stack(samples)
