@@ -110,3 +110,11 @@ $$
 - **My file works in the notebook but fails when graded.** It probably depends on something outside the file: an import from `algorithms/` or another file, a notebook variable, or a read from `data/`. Move that code into the file.
 - **The repository was updated.** Save your algorithm, run `git pull`, and then run `uv sync`.
 - **My variables are gone after a break.** Expected — see the note in [Section 1](#1-start-the-coursework). 
+
+## Updates
+On Dec 16, internal performance of the coursework was improved to make stage execution smoother when the budget is consumed.
+
+- **Old behavior:** `BudgetExceededError` was raised when the time limit was reached.
+- **Current behavior:** The curriculum continues and only an informative message is displayed.
+
+First commit or stash your work, then run `git pull --ff-only` to get the latest version.
