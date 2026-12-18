@@ -9,3 +9,7 @@ outputs/
 
 # Windows download markers (Alternate Data Stream copies)
 *:Zone.Identifier
+
+
+#egg info
+ML4CE_RL_CW_2026.egg-info/
