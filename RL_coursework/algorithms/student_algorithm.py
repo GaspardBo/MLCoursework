@@ -56,14 +56,15 @@ def train(
     """
     Train the single policy shared by all agents on ONE stage of the curriculum.
 
-    `env` contains only the household of this stage. It returns observations of
-    shape (num_agents, num_features): row i is the local observation of agent i.
-    Apply the same policy to every row.
+    `env` contains the households of this stage: stage k (`config.stage`, from 0)
+    has the first k + 1 households. It returns observations of shape
+    (num_agents, num_features): row i is the local observation of agent i. Apply the
+    same policy to every row.
 
     `policy` is the policy returned by the previous stage, or None at the first
-    stage (`config.stage == 0`), where you create it. Adapt it to the new household
-    without forgetting the previous ones, within `config.max_steps` environment
-    steps and `config.max_time` seconds.
+    stage (`config.stage == 0`), where you create it. Continue training it on the
+    households of this stage, within `config.max_steps` environment steps and
+    `config.max_time` seconds.
     """
     set_seed(seed)
     if policy is None:
