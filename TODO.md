@@ -2,7 +2,7 @@
 - [ ] Install `uv`, clone the repo, run `uv sync` in **both** `BO_coursework/` and `RL_coursework/` (RL needs `uv sync --locked`)
 - [ ] Confirm the notebooks open and the `.venv` kernel is selected
 - [ ] Read both README files plus the rules sections of both notebooks
-- [ ] BO: full names of everyone in `STUDENT_NAMES` in `my_algorithm.py`
+- [X] BO: full names of everyone in `STUDENT_NAMES` in `my_algorithm.py`
 - [ ] RL: set the group id in the last notebook cell
 
 ---
