@@ -1,3 +1,11 @@
+### Update repo if prof makes changes using:
+```bash
+git fetch upstream
+git switch main
+git merge upstream/main
+git push origin main
+```
+
 # ML4CE 2026 Coursework
 
 This repository contains the coursework for **Machine Learning for Chemical
